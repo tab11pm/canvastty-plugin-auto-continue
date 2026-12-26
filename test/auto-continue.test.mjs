@@ -6,13 +6,15 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DEFAULTS, badgeFor, detectLimit, nextAction, pickReset, showsLimitMenu } from '../services/auto-continue.mjs';
+import { DEFAULTS, badgeFor, detectLimit, nextAction, parseReset, pickReset, showsLimitMenu } from '../services/auto-continue.mjs';
 
 const entry = fileURLToPath(new URL('../services/auto-continue.mjs', import.meta.url));
 const MENU = "⎿  You've hit your limit · resets 3am (Asia/Novosibirsk)\n What do you want to do?\n ❯ 1. Upgrade your plan\n   2. Stop and wait for limit to reset\n Enter to confirm · Esc to cancel";
+// The menu without a reset time: the scenarios take it from CanvasTTY limits.
+const MENU_UNTIMED = MENU.replace(' · resets 3am (Asia/Novosibirsk)', '');
 const CLAUDE_BANNER = "● Working on the parser…\n⎿  5-hour limit reached ∙ resets 3am\n   /upgrade to increase your usage limit.\n\n❯ ";
 const CODEX_BANNER = "■ You've hit your usage limit. Upgrade to Pro (https://openai.com/chatgpt/pricing) or try again at 9:12 PM.\n\n› ";
-const options = { graceMs: 0, verifyMs: 1_000, retryMs: 5_000, maxAttempts: 3, maxLookups: 4 };
+const options = { ...DEFAULTS, graceMs: 0, verifyMs: 1_000, retryMs: 5_000, maxAttempts: 3, maxLookups: 4 };
 
 test('limit stops are recognised at the end of the screen, for Claude and Codex', () => {
   assert.equal(showsLimitMenu(MENU), true);
@@ -69,10 +71,30 @@ test('job steps: locate, wait, send through the menu, confirm, retry, drop', () 
   assert.equal(nextAction(job, null, '', 100, options).kind, 'drop');
   assert.equal(nextAction({ ...job, attempts: 3 }, idle, '', 100, options).kind, 'give-up');
   const sent = { ...job, phase: 'sent', sentAt: 1_000 };
-  assert.equal(nextAction(sent, { ...idle, status: 'working' }, '', 1_100, options).kind, 'done');
-  assert.equal(nextAction(sent, idle, MENU, 1_500, options).kind, 'wait');
-  assert.equal(nextAction(sent, idle, MENU, 2_500, options).kind, 'retry');
+  assert.equal(nextAction(sent, { ...idle, status: 'working' }, '', 1_100, options).kind, 'wait', 'a turn that starts may still fail');
+  assert.equal(nextAction(sent, idle, MENU, 1_500, options).kind, 'retry');
   assert.equal(nextAction(sent, idle, '❯ ', 2_500, options).kind, 'done');
+  // Codex: the old banner stays above the resume; only one after it means still limited.
+  const codex = { ...sent, agent: 'codex' };
+  const resumed = `${CODEX_BANNER}${options.resumeMessage}\n• Working (3s)\n`;
+  assert.equal(nextAction(codex, { ...idle, status: 'working' }, resumed, 1_500, options).kind, 'wait');
+  assert.equal(nextAction(codex, { ...idle, status: 'working' }, resumed, 2_500, options).kind, 'done');
+  assert.equal(nextAction(codex, { ...idle, status: 'working' }, `${resumed}${CODEX_BANNER}`, 1_500, options).kind, 'retry');
+  // Codex keeps a stopped card `working`: that is no turn of the person's while the banner ends the screen.
+  assert.equal(nextAction({ ...job, agent: 'codex' }, { ...idle, status: 'working' }, CODEX_BANNER, 50, options).kind, 'wait');
+});
+
+test('the reset time a banner names: wrapped, nearest occurrence, other zones left to limits', () => {
+  const now = new Date(2026, 10, 13, 18, 11).getTime();
+  const at = (hours, minutes, day = 13) => new Date(2026, 10, day, hours, minutes).getTime();
+  assert.equal(parseReset(CODEX_BANNER, now), at(21, 12));
+  assert.equal(parseReset("■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com/settings/usage or try again at\n7:31 PM.\n\n› ", now), at(19, 31));
+  assert.equal(parseReset('⎿  5-hour limit reached ∙ resets 3am', now), at(3, 0, 14), 'tomorrow night');
+  assert.equal(parseReset('⎿  limit reached ∙ resets 5pm', now), at(17, 0), 'just passed: due at once');
+  assert.equal(parseReset(MENU, now, 'Europe/Berlin'), null);
+  assert.equal(parseReset(MENU, now, 'Asia/Novosibirsk'), at(3, 0, 14));
+  assert.equal(parseReset("You've hit your usage limit. Try again at Nov 14th, 2026 3:05 PM.", now), null);
+  assert.equal(parseReset('❯ ', now), null);
 });
 
 test('manifest passes the CanvasTTY validator', async (t) => {
@@ -92,7 +114,7 @@ test('the service sees the stop, takes the reset from CanvasTTY limits and resum
   const dir = await mkdtemp(join(tmpdir(), 'auto-continue-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dataDir = dir;
-  await writeFile(join(dataDir, 'settings.json'), JSON.stringify({ graceMs: 0, tickMs: 100, verifyMs: 60_000, resumeMessage: 'continue please' }));
+  await writeFile(join(dataDir, 'settings.json'), JSON.stringify({ graceMs: 0, tickMs: 100, verifyMs: 300, resumeMessage: 'continue please' }));
 
   const resetAt = Date.now() + 700;
   const card = { id: 'card-1', provider: 'claude', role: 'agent', title: 'Mine', status: 'working', exitCode: null };
@@ -113,7 +135,7 @@ test('the service sees the stop, takes the reset from CanvasTTY limits and resum
         reply({ sessions: [{ ...card }] });
         // The turn ends at the limit: Claude shows its usage-limit options.
         card.status = 'idle';
-        return event(MENU);
+        return event(MENU_UNTIMED);
       case 'sessions.list': return reply({ sessions: [{ ...card }] });
       case 'limits.get': return reply({ state: 'ready', snapshot: { fetchedAt: Date.now(), providers: [
         { provider: 'claude', state: 'available', windows: [{ usedPercent: 100, resetsAt: resetAt }, { usedPercent: 60, resetsAt: resetAt + 86_400_000 }] }
@@ -138,7 +160,7 @@ test('the service sees the stop, takes the reset from CanvasTTY limits and resum
   await Promise.race([finished, new Promise((_, reject) => setTimeout(() =>
     reject(new Error(`scenario timed out: ${JSON.stringify({ logs, calls: calls.map((call) => call.method) })}`)), 8_000).unref())]);
 
-  const methods = calls.map((call) => call.method).filter((method) => !method.startsWith('storage.') && method !== 'sessions.list');
+  const methods = calls.map((call) => call.method).filter((method) => !method.startsWith('storage.') && method !== 'sessions.list' && method !== 'sessions.screen');
   assert.deepEqual(methods, ['sessions.subscribe', 'cards.setBadge', 'limits.get', 'cards.setBadge', 'sessions.dismiss', 'sessions.send', 'cards.setBadge', 'cards.setBadge']);
   const badges = calls.filter((call) => call.method === 'cards.setBadge').map((call) => call.params.badge);
   assert.equal(badges[0].text, '⏸ лимит', 'reset not known before limits answer');
@@ -170,7 +192,7 @@ test('a short turn the person starts before the reset drops the job even between
       case 'sessions.subscribe':
         reply({ sessions: [{ ...card }] });
         card.status = 'idle';
-        return event(MENU);
+        return event(MENU_UNTIMED);
       case 'sessions.list': return reply({ sessions: [{ ...card }] });
       case 'limits.get':
         reply({ state: 'ready', snapshot: { fetchedAt: Date.now(), providers: [
@@ -195,4 +217,44 @@ test('a short turn the person starts before the reset drops the job even between
   assert.ok(logs.some((message) => message.includes('continued before the reset')), JSON.stringify(logs));
   assert.equal(calls.filter((call) => call.method === 'cards.setBadge').at(-1)?.params.badge, null);
   assert.ok(!calls.some((call) => call.method === 'sessions.send' || call.method === 'sessions.dismiss'));
+});
+
+/** Codex at its limit keeps the card `working` and sends no event: the banner is read each tick, its time used. */
+test('a Codex card stuck working at its limit is found on screen and resumed at the banner time', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'auto-continue-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({ graceMs: 0, tickMs: 100, verifyMs: 300 }));
+
+  const now = new Date();
+  const clock = `${now.getHours() % 12 || 12}:${String(now.getMinutes()).padStart(2, '0')} ${now.getHours() < 12 ? 'AM' : 'PM'}`;
+  const card = { id: 'card-1', provider: 'codex', role: 'agent', title: 'mac-code · Codex', status: 'working', exitCode: null };
+  let screen = `› ok go\n■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com/settings/usage or try again at\n${clock}.\n\n› Ask Codex to do anything\n`;
+  const calls = [];
+  const logs = [];
+  const child = spawn(process.execPath, [entry], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    const message = JSON.parse(line);
+    if (message.method === 'log') { logs.push(message.params.message); return; }
+    calls.push(message);
+    const reply = (result) => send({ id: message.id, result });
+    switch (message.method) {
+      case 'storage.get': case 'storage.set': case 'cards.setBadge': return reply(null);
+      case 'sessions.subscribe': case 'sessions.list': return reply({ sessions: [{ ...card }] });
+      case 'sessions.screen': return reply({ sessionId: card.id, screen });
+      case 'sessions.send':
+        screen += `› ${message.params.text}\n• Working (1s • esc to interrupt)\n`;
+        return reply({ sessionId: card.id, sent: true, delivery: { stage: 'submitted' } });
+      default:
+        if (message.id !== undefined) send({ id: message.id, error: { code: -32601, message: 'no' } });
+    }
+  });
+  send({ method: 'canvastty.initialize', params: { apiVersion: 2, pluginId: 'dev.tab11pm.auto-continue', serviceId: 'continue', dataDir: dir, locale: 'en' } });
+  const deadline = Date.now() + 8_000;
+  while (!logs.some((message) => message.endsWith(': done')) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(logs.some((message) => message.endsWith(': done')), JSON.stringify(logs));
+  assert.ok(!calls.some((call) => call.method === 'limits.get'), 'the banner names the reset');
+  assert.equal(calls.filter((call) => call.method === 'sessions.send').length, 1);
+  assert.equal(calls.filter((call) => call.method === 'cards.setBadge').at(-1)?.params.badge, null);
 });

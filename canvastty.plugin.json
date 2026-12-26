@@ -2,7 +2,7 @@
   "apiVersion": 2,
   "id": "dev.tab11pm.auto-continue",
   "name": "Auto Continue",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Continues agents stopped at their usage limit in their own CanvasTTY card: the reset time comes from CanvasTTY's limits and the continue message is typed into that card after the reset.",
   "description.ru": "Продолжает агентов, упёршихся в лимит, в их же карточке CanvasTTY: время сброса берётся из лимитов CanvasTTY, после сброса в эту карточку пишется сообщение «продолжай».",
   "description.en": "Continues agents stopped at their usage limit in their own CanvasTTY card: the reset time comes from CanvasTTY's limits and the continue message is typed into that card after the reset.",
