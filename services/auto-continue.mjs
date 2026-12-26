@@ -1,8 +1,9 @@
 // CanvasTTY service: resumes an agent that stopped at its usage limit, in the same card, when the limit resets.
 //
-// The stop is seen on the card itself: a working -> idle change whose screen ends in the provider's limit
-// banner. The reset time comes from CanvasTTY's own limits (`limits.get`, the snapshot HOME shows). After the
-// reset the resume message is typed into that card (`sessions:control-any`), Claude's limit menu dismissed first.
+// The stop is seen on the card itself: its screen ends in the provider's limit banner, read on a status change
+// and every tick (`sessions.screen`), since Codex keeps a card `working` after a limit. The reset time is the one
+// the banner names, else CanvasTTY's own limits (`limits.get`, the snapshot HOME shows). After the reset the
+// resume message is typed into that card (`sessions:control-any`), Claude's limit menu dismissed first.
 //
 // A single file with no dependencies: CanvasTTY runs only the trusted entry file.
 
@@ -13,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULTS = {
   // After the reset time, before typing: the provider's window may lag a little.
-  graceMs: 20_000,
+  graceMs: 3 * 60_000,
   tickMs: 10_000,
   // CanvasTTY caches limits for 60 s: a stop seen just now may not be in the snapshot yet.
   lookupRetryMs: 70_000,
@@ -71,6 +72,37 @@ export function detectLimit(screen, provider) {
   return MODEL_LIMIT.test(joined) && MODEL_REMEDY.test(joined) ? 'model' : null;
 }
 
+// "try again at 7:31 PM" (Codex), "resets 3am (Asia/Novosibirsk)" (Claude): a time of day, no date.
+const RESET_AT = /(?:try again at|resets?(?:\s+at)?)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b(?:\s*\(([\w/+-]+)\))?/giu;
+const HOUR = 3_600_000;
+
+/**
+ * The reset time a limit banner at the end of the screen names, as the occurrence of that time of day nearest to
+ * `now` (a banner seen after its time has passed is due at once). Null when it names none.
+ * shortcut: a reset with a date ("Nov 14, 5am") or in another time zone is left to CanvasTTY limits.
+ */
+export function parseReset(screen, now = Date.now(), zone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  // Joined: the card wraps a long banner, so the time can start the next line.
+  const match = [...tailLines(screen).join(' ').matchAll(RESET_AT)].at(-1);
+  if (!match || (match[4] && match[4] !== zone)) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2] ?? 0);
+  if (hours < 1 || hours > 12 || minutes > 59) return null;
+  const at = new Date(now);
+  at.setHours((hours % 12) + (match[3].toLowerCase() === 'pm' ? 12 : 0), minutes, 0, 0);
+  let resetAt = at.getTime();
+  if (resetAt - now > 12 * HOUR) resetAt -= 24 * HOUR;
+  else if (now - resetAt > 12 * HOUR) resetAt += 24 * HOUR;
+  return resetAt;
+}
+
+/** The screen from the last resume message on: the banner that stopped the agent stays above it. */
+function afterResume(screen, message) {
+  const text = String(screen ?? '');
+  const at = text.lastIndexOf(message.slice(0, 24));
+  return at < 0 ? text : text.slice(at);
+}
+
 /**
  * The reset time of the provider's exhausted window in a CanvasTTY `LimitsSnapshot`: the latest `resetsAt` of a
  * window at 100 % (or, with `near`, at 95 %), so a weekly limit wins over the 5-hour one. Null when none is.
@@ -108,8 +140,9 @@ export function badgeFor(resetAt, locale = 'en', now = Date.now()) {
 export function nextAction(job, card, screen, now, options = DEFAULTS) {
   if (!card || card.exitCode != null) return { kind: 'drop', reason: 'card closed or agent exited' };
   if (job.phase === 'locating' || job.phase === 'waiting') {
-    // A turn started before the reset (the person continued): theirs now.
-    if (card.status === 'working') return { kind: 'drop', reason: 'continued before the reset' };
+    // A turn started before the reset (the person continued): theirs now. Codex stays `working` at its limit,
+    // so a working card still ending in the banner is not one.
+    if (card.status === 'working' && detectLimit(screen, job.agent) !== 'reset') return { kind: 'drop', reason: 'continued before the reset' };
     if (now < job.due) return { kind: 'wait' };
     if (job.phase === 'locating') {
       // No provider window is full: the banner was output that only looked like one.
@@ -120,10 +153,9 @@ export function nextAction(job, card, screen, now, options = DEFAULTS) {
     return { kind: showsLimitMenu(screen) ? 'dismiss-and-send' : 'send' };
   }
   if (job.phase === 'sent') {
-    if (card.status === 'working') return { kind: 'done' };
+    // A banner after the resume: the limit has not reset yet (a turn that starts and fails is `working` too).
+    if (detectLimit(afterResume(screen, options.resumeMessage), job.agent) === 'reset') return { kind: 'retry', reason: 'still limited' };
     if (now - job.sentAt < options.verifyMs) return { kind: 'wait' };
-    if (detectLimit(screen, job.agent) === 'reset') return { kind: 'retry', reason: 'still limited' };
-    // Idle again without a limit banner: the turn was short and finished.
     return { kind: 'done' };
   }
   return { kind: 'wait' };
@@ -145,6 +177,9 @@ function service() {
   let jobs = {};
   /** Test mode runs once per card and service start. */
   const tested = new Set();
+  /** cardId -> the screen tail last checked for a banner, so a banner left on screen is handled once. */
+  const scanned = new Map();
+  let screensReadable = true;
 
   const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   const log = (message, level = 'info') => send({ method: 'log', params: { level, message } });
@@ -162,7 +197,7 @@ function service() {
   const setBadge = (cardId, badge) => request('cards.setBadge', { sessionId: cardId, badge }).catch((error) => log(`badge: ${error.message}`, 'warn'));
 
 
-  function startJob(card, why, resetAt = null) {
+  function startJob(card, why, resetAt = parseReset(cards.get(card.id)?.screen)) {
     const now = Date.now();
     jobs[card.id] = {
       cardId: card.id, agent: card.provider, title: card.title, lookups: 0, attempts: 0, resetAt,
@@ -180,14 +215,15 @@ function service() {
     log(`"${job.title}": ${kind}${reason ? ` (${reason})` : ''}`, kind === 'give-up' ? 'warn' : 'info');
   }
 
-  /** Session events: a working -> idle change that ends in a limit banner is a stop. */
+  /** Session events: a status change whose screen ends in a limit banner is a stop. */
   function observe(type, summary, screen) {
     const previous = cards.get(summary.id);
     if (type === 'closed') { cards.delete(summary.id); return; }
     cards.set(summary.id, { summary, screen: screen ?? previous?.screen ?? '' });
     const job = jobs[summary.id];
-    // A turn started before the reset is the person's, however short: ticks alone could miss it.
-    if (job && summary.status === 'working' && (job.phase === 'locating' || job.phase === 'waiting')) {
+    // A turn started before the reset is the person's, however short: ticks alone could miss it. Only a status
+    // change: the `restored` snapshot of the subscribe answer can arrive after the event that started the job.
+    if (job && type === 'status' && summary.status === 'working' && (job.phase === 'locating' || job.phase === 'waiting')) {
       endJob(job, 'drop', 'continued before the reset');
       save();
       return;
@@ -198,7 +234,15 @@ function service() {
       startJob(summary, 'test mode', Date.now() + options.testResetInMs);
       return;
     }
-    if (type !== 'status' || previous?.summary.status !== 'working' || !screen) return;
+    // Any status change with a screen: one that arrives before the subscribe answer has no previous status.
+    if (type === 'status' && screen) scan(summary, screen);
+  }
+
+  /** A banner at the end of a card's screen starts a job, once per screen. */
+  function scan(summary, screen) {
+    const tail = tailLines(screen).join('\n');
+    if (scanned.get(summary.id) === tail) return;
+    scanned.set(summary.id, tail);
     const limit = detectLimit(screen, summary.provider);
     if (limit === 'reset') startJob(summary, 'banner on screen');
     else if (limit === 'model') {
@@ -215,16 +259,40 @@ function service() {
       open.add(summary.id);
       cards.set(summary.id, { summary, screen: cards.get(summary.id)?.screen ?? '' });
     }
-    for (const id of cards.keys()) if (!open.has(id)) cards.delete(id);
+    for (const id of cards.keys()) if (!open.has(id)) { cards.delete(id); scanned.delete(id); }
   }
 
-  async function locate(job) {
-    let resetAt = null;
-    try {
-      const answer = await request('limits.get', {});
-      resetAt = pickReset(answer?.snapshot, job.agent, job.lookups >= 2);
-    } catch (error) {
-      log(`limits.get: ${error.message}`, 'warn');
+  /** Every tick: an agent that ends its turn without a status change (Codex at its limit) sends no event. */
+  async function readScreens() {
+    if (!screensReadable) return;
+    for (const [id, entry] of cards) {
+      if (!AGENTS.has(entry.summary.provider) || entry.summary.status === 'needs_approval') continue;
+      let answer;
+      try {
+        answer = await request('sessions.screen', { sessionId: id });
+      } catch (error) {
+        if (/unknown host method|not found/iu.test(error.message)) {
+          screensReadable = false;
+          log('this CanvasTTY cannot read card screens on demand: only status changes are watched', 'warn');
+          return;
+        }
+        continue;
+      }
+      if (typeof answer?.screen !== 'string' || cards.get(id) !== entry) continue;
+      entry.screen = answer.screen;
+      if (!jobs[id]) scan(entry.summary, answer.screen);
+    }
+  }
+
+  async function locate(job, screen) {
+    let resetAt = parseReset(screen);
+    if (resetAt === null) {
+      try {
+        const answer = await request('limits.get', {});
+        resetAt = pickReset(answer?.snapshot, job.agent, job.lookups >= 2);
+      } catch (error) {
+        log(`limits.get: ${error.message}`, 'warn');
+      }
     }
     // The person continued while the lookup ran: the job is gone, and so is its badge.
     if (jobs[job.cardId] !== job) return;
@@ -249,7 +317,7 @@ function service() {
       const action = nextAction(job, card, entry?.screen ?? '', Date.now(), options);
       if (action.kind === 'wait') continue;
       changed = true;
-      if (action.kind === 'locate') { await locate(job); continue; }
+      if (action.kind === 'locate') { await locate(job, entry?.screen); continue; }
       if (action.kind === 'drop' || action.kind === 'done' || action.kind === 'give-up') {
         endJob(job, action.kind, action.reason, action.kind === 'give-up'
           ? { text: locale === 'ru' ? 'не продолжилось' : 'resume failed', tone: 'error', tooltip: `${job.attempts} attempts` }
@@ -294,6 +362,7 @@ function service() {
     ticking = true;
     try {
       await refreshCards();
+      await readScreens();
       await runJobs();
     } catch (error) {
       log(`tick: ${error.message}`, 'warn');
@@ -319,6 +388,11 @@ function service() {
       if (saved?.jobs && typeof saved.jobs === 'object') jobs = saved.jobs;
       // A resume cut short by a restart is tried again.
       for (const job of Object.values(jobs)) if (job.phase === 'sending') job.phase = 'waiting';
+      // Badges do not outlive the service: show the saved jobs again.
+      for (const job of Object.values(jobs)) {
+        setBadge(job.cardId, job.phase === 'sent' ? { text: locale === 'ru' ? '▶ продолжаю' : '▶ resuming', tone: 'info' }
+          : badgeFor(job.resetAt, locale));
+      }
     } catch (error) {
       log(`loading state: ${error.message}`, 'warn');
     }
